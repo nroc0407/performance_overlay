@@ -30,6 +30,7 @@ import winreg
 import psutil
 import pystray
 from PIL import Image, ImageDraw
+from pystray._util import win32 as tray_api
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "perf_overlay.json")
@@ -41,6 +42,7 @@ TASK_NAME = "PerfOverlay"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "PerfOverlay"
 INTERVAL_MS = 1000
+TRAY_CHECK_TICKS = 5
 
 BG = "#111418"
 FG = "#e8e8e8"
@@ -662,6 +664,35 @@ def tray_image(game_mode=False, hidden=False):
         x = 10 + i * 16
         d.rectangle((x, 54 - h, x + 11, 54), fill=color)
     return img
+
+
+class TrayIcon(pystray.Icon):
+    """pystray icon that notices when Windows does not have it and adds it again.
+
+    pystray ignores the result of Shell_NotifyIcon, so a single failed add would
+    leave the overlay running without a tray icon until the next start.
+    """
+
+    def _message(self, code, flags, **kwargs):
+        """Same call as pystray's own, but returns whether Windows accepted it."""
+        return bool(tray_api.Shell_NotifyIcon(code, tray_api.NOTIFYICONDATAW(
+            cbSize=ctypes.sizeof(tray_api.NOTIFYICONDATAW),
+            hWnd=self._hwnd,
+            hID=id(self),
+            uFlags=flags,
+            **kwargs)))
+
+    def _registered(self):
+        # Modifying an icon fails when the taskbar does not know it.
+        return self._message(tray_api.NIM_MODIFY, tray_api.NIF_TIP, szTip=self.title)
+
+    def ensure_shown(self):
+        if not self.visible or self._registered():
+            return
+        self._show()
+        if self._registered():
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), "tray icon was missing; added again",
+                  file=sys.stderr)
 
 
 def round_corners(hwnd):
@@ -1331,8 +1362,8 @@ class Overlay:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(text("quit"), call(self.quit)),
         )
-        self.tray = pystray.Icon("PerfOverlay", tray_image(self.cfg["game_mode"]),
-                                 "Perf Overlay", menu)
+        self.tray = TrayIcon("PerfOverlay", tray_image(self.cfg["game_mode"]),
+                             "Perf Overlay", menu)
         self.tray.run_detached()
 
     def toggle_settings(self):
@@ -1501,6 +1532,8 @@ class Overlay:
             self._keep_topmost()
         else:
             self.tray.title = self.t("hidden_tip")  # nothing measured while hidden
+        if self.ticks % TRAY_CHECK_TICKS == 0:
+            self.tray.ensure_shown()
         if self.gpu.crashed and not self._restarted_recently():
             self._restart()
 
