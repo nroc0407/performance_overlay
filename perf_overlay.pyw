@@ -18,6 +18,8 @@ import ctypes.wintypes as wintypes
 import json
 import os
 import queue
+import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -495,6 +497,37 @@ def _run_hidden(args):
                           creationflags=subprocess.CREATE_NO_WINDOW)
 
 
+def named_exe():
+    """Path of PerfOverlay.exe, a copy of pythonw.exe kept in runtime/.
+
+    Under its own process name the overlay survives commands that end every
+    "pythonw" on the PC, and Task Manager shows what it is. runtime/ is laid out
+    like a venv, so the copy uses the installed Python's library and packages.
+    """
+    if os.path.basename(sys.executable).lower() == "perfoverlay.exe":
+        return sys.executable
+    base = sys.base_prefix
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    fallback = pythonw if os.path.exists(pythonw) else sys.executable
+    if sys.prefix != base:  # started from a real venv: its packages aren't in base
+        return fallback
+    scripts = os.path.join(HERE, "runtime", "Scripts")
+    exe = os.path.join(scripts, "PerfOverlay.exe")
+    try:
+        os.makedirs(scripts, exist_ok=True)
+        for name in os.listdir(base):
+            if re.fullmatch(r"python3\d*\.dll|vcruntime140(_1)?\.dll", name, re.I):
+                shutil.copy2(os.path.join(base, name), scripts)
+        with open(os.path.join(HERE, "runtime", "pyvenv.cfg"), "w", encoding="utf-8") as f:
+            f.write(f"home = {base}\ninclude-system-site-packages = true\n"
+                    f"version = {sys.version.split()[0]}\n")
+        shutil.copy2(os.path.join(base, "pythonw.exe"), exe)
+    except OSError as e:  # e.g. the files are in use by a running overlay
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), "PerfOverlay.exe not refreshed:", e,
+              file=sys.stderr)
+    return exe if os.path.exists(exe) else fallback
+
+
 def startup_task_exists():
     return _run_hidden(["schtasks", "/Query", "/TN", TASK_NAME]).returncode == 0
 
@@ -507,9 +540,7 @@ def set_startup_task(enable):
     The 15 s delay lets the taskbar come up so the tray icon can register.
     """
     if enable:
-        exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-        if not os.path.exists(exe):
-            exe = sys.executable
+        exe = named_exe()
         script = os.path.abspath(__file__)
         ps = f"""
 $u = "$env:USERDOMAIN\\$env:USERNAME"
@@ -1555,9 +1586,8 @@ class Overlay:
         if _instance_mutex:  # let the new process take the single-instance mutex
             k32.CloseHandle(wintypes.HANDLE(_instance_mutex))
             _instance_mutex = None
-        exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-        subprocess.Popen([exe if os.path.exists(exe) else sys.executable,
-                          os.path.abspath(__file__), RESTART_FLAG, str(time.time())],
+        subprocess.Popen([named_exe(), os.path.abspath(__file__),
+                          RESTART_FLAG, str(time.time())],
                          cwd=HERE, creationflags=subprocess.DETACHED_PROCESS)
         self._save()
         self.tray.stop()  # remove the tray icon now rather than leaving a ghost

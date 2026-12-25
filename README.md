@@ -37,5 +37,6 @@ pythonw perf_overlay.pyw
 
 - GPU 수치는 NVIDIA 드라이버에 포함된 `nvml.dll`을 사용한다. NVIDIA GPU가 없으면 `N/A`로 표시된다.
 - "Windows 시작 시 실행"은 작업 스케줄러에 현재 사용자 전용 로그온 작업(`PerfOverlay`, 15초 지연)으로 등록된다. 관리자 권한은 필요 없다.
+- 이 작업은 `runtime\Scripts\PerfOverlay.exe`로 실행된다. `pythonw.exe`를 복사한 파일이라, 다른 프로그램이 `pythonw`를 이름으로 한꺼번에 종료해도 같이 꺼지지 않는다. 직접 `pythonw`로 실행하면 이 보호가 없다. Python을 업데이트했으면 앱을 종료하고 위 `pythonw` 명령으로 실행한 뒤 "Windows 시작 시 실행"을 껐다 켜면 새로 만들어진다.
 - 콘솔 없이 실행할 때 생기는 오류는 `perf_overlay.log`에 남는다.
 - 설정(위치, 투명도, 게임 모드, 표시할 드라이브)은 같은 폴더의 `perf_overlay.json`에 저장된다. 표시할 드라이브는 `"drives": ["C:\\", "D:\\"]`로 바꿀 수 있다. USB 저장소 자동 표시는 `"usb_drives": false`로 끈다.

@@ -2,3 +2,5 @@
 perf_overlay.json
 # error log written when run without a console (pythonw)
 perf_overlay.log
+# PerfOverlay.exe: per-machine copy of pythonw.exe
+runtime/
