@@ -10,8 +10,7 @@ free space, read / write speed and active time.
 - Settings live in perf_overlay.json next to this script ("drives" picks
   which drives to show; plugged-in USB storage is added by itself).
 
-Requires: psutil, pystray, pillow. GPU stats use nvml.dll, which ships with
-the NVIDIA driver.
+Requires: psutil. GPU stats use nvml.dll, which ships with the NVIDIA driver.
 """
 import ctypes
 import ctypes.wintypes as wintypes
@@ -23,6 +22,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -30,9 +30,9 @@ import traceback
 import winreg
 
 import psutil
-import pystray
-from PIL import Image, ImageDraw
-from pystray._util import win32 as tray_api
+
+from win_tray import TrayIcon
+
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "perf_overlay.json")
@@ -44,7 +44,7 @@ TASK_NAME = "PerfOverlay"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "PerfOverlay"
 INTERVAL_MS = 1000
-TRAY_CHECK_TICKS = 5
+HIDDEN_INTERVAL_MS = 15000
 
 BG = "#111418"
 FG = "#e8e8e8"
@@ -83,6 +83,7 @@ STRINGS = {
         "move_hint": "오버레이를 드래그해서 옮기세요. 더블클릭해도 완료됩니다.",
         "opacity": "투명도",
         "startup": "Windows 시작 시 실행",
+        "startup_error": "설정 확인 실패",
         "language": "언어",
         "quit": "종료",
         "settings": "설정",
@@ -114,6 +115,7 @@ STRINGS = {
         "move_hint": "Drag the overlay to move it. Double-click it to finish.",
         "opacity": "Opacity",
         "startup": "Start with Windows",
+        "startup_error": "Check failed",
         "language": "Language",
         "quit": "Quit",
         "settings": "Settings",
@@ -153,6 +155,132 @@ def load_color(pct):
     return "#4cd964"
 
 
+def load_config(path):
+    """Tolerate partial, older and manually edited settings without losing extra keys."""
+    defaults = {"x": None, "y": None, "alpha": 0.85, "drives": ["C:\\", "D:\\"],
+                "game_mode": False, "lang": default_language(), "auto_game": True,
+                "extra_games": [], "not_games": [], "hover_hide": True, "ping_host": "1.1.1.1",
+                "usb_drives": True, "show_net": False}
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return defaults
+    if not isinstance(data, dict):
+        return defaults
+    # Older releases showed a NET row on the desktop. Keep it on upgrades only.
+    if "drives" in data and "usb_drives" not in data and "ping_host" not in data:
+        defaults["show_net"] = True
+    cfg = {**defaults, **data}
+    for key, value in defaults.items():
+        if isinstance(value, bool) and not isinstance(cfg[key], bool):
+            cfg[key] = value
+    for key in ("x", "y"):
+        if type(cfg[key]) is not int:
+            cfg[key] = None
+    if type(cfg["alpha"]) not in (int, float) or not 0.3 <= cfg["alpha"] <= 1:
+        cfg["alpha"] = defaults["alpha"]
+    if not isinstance(cfg["lang"], str) or cfg["lang"] not in STRINGS:
+        cfg["lang"] = defaults["lang"]
+    for key in ("extra_games", "not_games"):
+        names = cfg[key]
+        cfg[key] = [n for n in names if isinstance(n, str) and n] if isinstance(names, list) else []
+    drives = cfg["drives"]
+    if isinstance(drives, list):
+        valid = [d[0].upper() + ":\\" for d in drives
+                 if isinstance(d, str) and re.fullmatch(r"[A-Za-z]:[\\/]?", d)]
+        cfg["drives"] = list(dict.fromkeys(valid)) if valid or not drives else defaults["drives"]
+    else:
+        cfg["drives"] = defaults["drives"]
+    host = cfg["ping_host"]
+    if not isinstance(host, str) or not host.strip() or "\x00" in host or len(host) > 253:
+        cfg["ping_host"] = defaults["ping_host"]
+    return cfg
+
+
+def save_config(path, data):
+    """Never truncate the previous settings if a write fails or is interrupted."""
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path),
+                                         prefix=".perf-overlay-", suffix=".tmp", delete=False) as f:
+            tmp = f.name
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+class Sampler:
+    """One outstanding read per device group. A stalled driver cannot block Tk or queue more reads."""
+
+    def __init__(self, reader, post, receive):
+        self.reader, self.post, self.receive = reader, post, receive
+        self.jobs = queue.SimpleQueue()
+        self.thread = None
+        self.epoch = 0
+        self.started = None
+        self.active = self.stale = False
+
+    def request(self, *args):
+        if self.started is not None:
+            if self.active and not self.stale and time.monotonic() - self.started >= 3:
+                self.stale = True
+                self.receive(None)
+            return False
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._run, name=type(self.reader).__name__,
+                                           daemon=True)
+            self.thread.start()
+        self.active, self.stale = True, False
+        self.started = time.monotonic()
+        self.jobs.put((self.epoch, args))
+        return True
+
+    def pause(self):
+        if self.active:
+            self.active = False
+            self.epoch += 1
+            self.jobs.put(None)  # release handles on their own thread
+
+    def stop(self):
+        self.pause()
+        self.receive = None  # do not retain a bound Tk callback during driver shutdown
+        if self.thread:
+            self.jobs.put(False)
+
+    def _run(self):
+        log_after = 0
+        while True:
+            job = self.jobs.get()
+            if job is False:
+                return
+            result = None
+            try:
+                if job is None:
+                    self.reader.close()
+                else:
+                    epoch, args = job
+                    if epoch == self.epoch:
+                        result = self.reader.read(*args)
+            except Exception:
+                if time.monotonic() >= log_after:
+                    traceback.print_exc()
+                    log_after = time.monotonic() + 60
+            if job is not None:
+                self.post(self._deliver, epoch, result)
+
+    def _deliver(self, epoch, result):
+        self.started = None
+        if self.active and self.epoch == epoch:
+            self.receive(result)
+
+
 class Gpu:
     """NVIDIA GPU utilization and VRAM via NVML."""
 
@@ -170,11 +298,15 @@ class Gpu:
         self.nvml = None
         self.retry_at = 0.0
         self.crashed = False  # nvml.dll faulted; it can't be used again in this process
-        try:
-            self.nvml = ctypes.WinDLL("nvml.dll")
-        except OSError:
-            return  # no NVIDIA driver
-        self._connect()
+        self.loaded = False
+
+    def close(self):
+        if self.handle is not None and not self.crashed:
+            self.handle = None
+            try:
+                self.nvml.nvmlShutdown()
+            except OSError:
+                self.crashed = True
 
     def _connect(self):
         self.handle = None
@@ -185,7 +317,7 @@ class Gpu:
                 if self.nvml.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(h)) == 0:
                     self.handle = h
         except OSError:
-            pass
+            self.crashed = True
         if self.handle is None:
             self.retry_at = time.monotonic() + self.RETRY_S
 
@@ -198,6 +330,12 @@ class Gpu:
         this process and any further call hangs, so it sets `crashed` and the
         overlay restarts itself.
         """
+        if not self.loaded:
+            self.loaded = True
+            try:
+                self.nvml = ctypes.WinDLL("nvml.dll")
+            except OSError:
+                return None  # no NVIDIA driver
         if self.nvml is None or self.crashed:
             return None
         if self.handle is None:
@@ -302,10 +440,10 @@ class DiskIO:
 
     RETRY_S = 10
 
-    def __init__(self, drive):
+    def __init__(self, drive, removable):
         self.drive = drive
         # A handle left open would keep Windows from safely removing the drive.
-        self.hold = not is_plug_in(drive)
+        self.hold = not removable
         self.handle = None
         self.last = None
         self.retry_at = 0.0
@@ -349,12 +487,68 @@ class DiskIO:
         return rd, wr, max(0.0, min(100.0, active))
 
 
+class Drives:
+    """Sample I/O every second. Refresh capacity and device types much less often."""
+
+    RESCAN_S = 15
+
+    def __init__(self, cfg):
+        self.configured = tuple(cfg["drives"])
+        self.usb = cfg["usb_drives"]
+        self.readers = {}
+        self.usage = {}
+        self.mask = None
+        self.rescan_at = 0
+
+    def close(self):
+        for reader in self.readers.values():
+            reader.close()
+        self.readers.clear()
+        self.mask = None
+
+    def _scan(self, mask):
+        candidates = list(self.configured)
+        if self.usb:
+            for bit in range(26):
+                drive = f"{chr(65 + bit)}:\\"
+                if mask & (1 << bit) and drive not in candidates:
+                    candidates.append(drive)
+        usage = {}
+        for drive in candidates:
+            if not mask & (1 << (ord(drive[0]) - 65)):
+                continue
+            removable = is_plug_in(drive)
+            if drive not in self.configured and not removable:
+                continue
+            try:
+                usage[drive] = psutil.disk_usage(drive)
+            except OSError:  # unplugged or empty card reader
+                continue
+            reader = self.readers.get(drive)
+            if reader is None or reader.hold == removable:
+                if reader:
+                    reader.close()
+                self.readers[drive] = DiskIO(drive, removable)
+        for drive in self.readers.keys() - usage.keys():
+            self.readers.pop(drive).close()
+        self.usage, self.mask = usage, mask
+        self.rescan_at = time.monotonic() + self.RESCAN_S
+
+    def read(self, force=False):
+        mask = _k32.GetLogicalDrives()
+        if not mask:
+            return None
+        if force or mask != self.mask or time.monotonic() >= self.rescan_at:
+            self._scan(mask)
+        return self.usage, {d: self.readers[d].read() for d in self.usage}
+
+
 class _Guid(ctypes.Structure):
     _fields_ = [("bytes", ctypes.c_ubyte * 16)]
 
 
 class _IfRow2(ctypes.Structure):
-    """MIB_IF_ROW2 (1352 bytes); only InterfaceIndex, InOctets and OutOctets are used."""
+    """MIB_IF_ROW2 (1352 bytes), including link speeds and byte counters."""
     _fields_ = [("luid", ctypes.c_uint64), ("index", wintypes.ULONG), ("guid", _Guid),
                 ("alias", wintypes.WCHAR * 257), ("description", wintypes.WCHAR * 257),
                 ("phys_len", wintypes.ULONG), ("phys", ctypes.c_ubyte * 32),
@@ -378,93 +572,129 @@ _iphlp.IcmpSendEcho.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID
                                 wintypes.LPVOID, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD]
 
 
+_iphlp.IcmpCloseHandle.argtypes = [wintypes.HANDLE]
+
+
 def ipv4(host):
     """IPv4 address as the integer Windows' IPAddr expects, or None if it can't resolve."""
     try:
         return int.from_bytes(socket.inet_aton(socket.gethostbyname(host)), "little")
-    except OSError:
+    except (OSError, UnicodeError, ValueError):
         return None
 
 
 class Net:
     """Down / up speed of the adapter Windows routes internet traffic through.
 
-    Reads just that one adapter (GetIfEntry2, ~50 µs) instead of listing every
-    adapter, virtual ones included (psutil, ~6 ms). Only used in game mode.
+    Reads just one interface, including for legacy configurations with a NET row.
     """
 
     ROUTE_DEST = ipv4("1.1.1.1")  # any internet address works; it only picks the route
     REPICK_S = 30                 # follow a switch to Wi-Fi / VPN
 
     def __init__(self):
+        self.reset()
+
+    def reset(self):
         self.row = _IfRow2()
-        self.picked_at = -1e9
-        self.last = None
+        self.picked_at, self.last = -1e9, None
 
     def _pick(self):
         idx = wintypes.DWORD()
         self.picked_at = time.monotonic()
         if _iphlp.GetBestInterface(wintypes.DWORD(self.ROUTE_DEST), ctypes.byref(idx)) != 0:
+            self.row, self.last = _IfRow2(), None
             return False
         if idx.value != self.row.index:
-            self.row.index, self.last = idx.value, None
+            # GetIfEntry2 prioritizes a nonzero LUID, even when the index changed.
+            self.row, self.last = _IfRow2(), None
+            self.row.index = idx.value
         return True
 
     def read(self):
         """Returns (down B/s, up B/s), or None while offline."""
         now = time.monotonic()
-        if now - self.picked_at > self.REPICK_S and not self._pick():
-            self.last = None
-            return None
+        if not self.row.index or now - self.picked_at > self.REPICK_S:
+            if not self._pick():
+                return None
         if _iphlp.GetIfEntry2(ctypes.byref(self.row)) != 0:
-            self.picked_at, self.last = -1e9, None  # adapter gone; pick again next time
+            self.reset()
             return None
         prev, self.last = self.last, (self.row.in_octets, self.row.out_octets, now)
-        if prev is None or not 0 < now - prev[2] < 3:  # first read, or not sampled meanwhile
+        if prev is None or not 0 < now - prev[2] < 3:
             return 0.0, 0.0
         dt = now - prev[2]
-        return (self.row.in_octets - prev[0]) / dt, (self.row.out_octets - prev[1]) / dt
+        return max(0, self.row.in_octets - prev[0]) / dt, max(0, self.row.out_octets - prev[1]) / dt
 
 
 class Pinger:
-    """Pings `host` once a second on its own thread while active (game mode).
-
-    `rtt` is the last round trip in ms, -1 after a lost ping, None until the
-    first reply. Plain ICMP echo, so no admin is needed.
-    """
+    """A single ICMP worker, created only on entering a visible game mode."""
 
     TIMEOUT_MS = 1000
 
     def __init__(self, host):
-        self.host, self.addr = host, None
+        self.host = host
         self.rtt = None
         self.active = threading.Event()
-        threading.Thread(target=self._run, daemon=True).start()
+        self.thread = None
+        self.epoch = 0
+        self.lock = threading.Lock()
 
     def set_active(self, on):
-        if on and not self.active.is_set():
-            self.rtt = None  # don't show a value from the last game
+        if on == self.active.is_set():
+            return
+        with self.lock:
+            self.epoch += 1
+            self.rtt = None
+            if not on:
+                self.active.clear()
+                return
             self.active.set()
-        elif not on:
-            self.active.clear()
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._run, name="PerfOverlay-Ping", daemon=True)
+                self.thread.start()
+
+    def _ping(self, handle, addr, reply):
+        if not handle or handle == INVALID_HANDLE or addr is None:
+            return -1
+        if not _iphlp.IcmpSendEcho(handle, addr, b"perf", 4, None, reply, len(reply),
+                                   self.TIMEOUT_MS):
+            return -1
+        # A reply such as "destination unreachable" is not a successful echo.
+        if int.from_bytes(reply.raw[4:8], "little"):
+            return -1
+        return int.from_bytes(reply.raw[8:12], "little")
 
     def _run(self):
-        handle = _iphlp.IcmpCreateFile()
         reply = ctypes.create_string_buffer(64)
-        data = b"perf"
         while True:
             self.active.wait()
-            start = time.monotonic()
-            if self.addr is None:
-                self.addr = ipv4(self.host)
-            if self.addr is None:
-                self.rtt = -1
-            elif _iphlp.IcmpSendEcho(handle, self.addr, data, len(data), None, reply,
-                                     len(reply), self.TIMEOUT_MS):
-                self.rtt = int.from_bytes(reply.raw[8:12], "little")  # RoundTripTime
-            else:
-                self.rtt = -1
-            time.sleep(max(0.0, 1.0 - (time.monotonic() - start)))
+            epoch = self.epoch
+            handle = None
+            try:
+                handle = _iphlp.IcmpCreateFile()
+                addr = None
+                while self.active.is_set() and epoch == self.epoch:
+                    start = time.monotonic()
+                    if addr is None:
+                        addr = ipv4(self.host)
+                    if epoch != self.epoch:
+                        break
+                    rtt = self._ping(handle, addr, reply)
+                    with self.lock:
+                        if epoch == self.epoch:
+                            self.rtt = rtt
+                    time.sleep(max(0.0, 1.0 - (time.monotonic() - start)))
+                    if not handle or handle == INVALID_HANDLE:
+                        break  # retry creation, without spinning
+            except OSError:
+                with self.lock:
+                    if epoch == self.epoch:
+                        self.rtt = -1
+                time.sleep(1)
+            finally:
+                if handle and handle != INVALID_HANDLE:
+                    _iphlp.IcmpCloseHandle(handle)
 
 
 def fmt_rate_short(bps):
@@ -493,7 +723,7 @@ def fmt_size(nbytes):
 
 
 def _run_hidden(args):
-    return subprocess.run(args, capture_output=True, text=True,
+    return subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=15,
                           creationflags=subprocess.CREATE_NO_WINDOW)
 
 
@@ -540,11 +770,12 @@ def set_startup_task(enable):
     The 15 s delay lets the taskbar come up so the tray icon can register.
     """
     if enable:
-        exe = named_exe()
-        script = os.path.abspath(__file__)
+        exe = named_exe().replace("'", "''")
+        script = os.path.abspath(__file__).replace("'", "''")
+        directory = HERE.replace("'", "''")
         ps = f"""
 $u = "$env:USERDOMAIN\\$env:USERNAME"
-$a = New-ScheduledTaskAction -Execute '{exe}' -Argument '"{script}"' -WorkingDirectory '{HERE}'
+$a = New-ScheduledTaskAction -Execute '{exe}' -Argument '"{script}"' -WorkingDirectory '{directory}'
 $t = New-ScheduledTaskTrigger -AtLogOn -User $u
 $t.Delay = 'PT15S'
 $p = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited
@@ -571,12 +802,6 @@ NOT_GAMES = {"steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe",
              "riotclientservices.exe", "riotclientux.exe", "riotclientuxrender.exe",
              "leagueclient.exe", "leagueclientux.exe", "leagueclientuxrender.exe",
              "unitycrashhandler64.exe", "unitycrashhandler32.exe", "crashreportclient.exe"}
-
-
-def cursor_pos():
-    pt = wintypes.POINT()
-    ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
-    return pt.x, pt.y
 
 
 def foreground_pid():
@@ -680,52 +905,6 @@ def virtual_screen():
     return x, y, x + gsm(78), y + gsm(79)
 
 
-def tray_image(game_mode=False, hidden=False):
-    """64x64 icon: three bars of rising height, blue in game mode, grey when hidden."""
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle((0, 0, 63, 63), radius=12, fill=BG)
-    if hidden:
-        colors = [DIM] * 3
-    elif game_mode:
-        colors = [ACCENT] * 3
-    else:
-        colors = ["#4cd964", "#ffb84d", "#ff5c5c"]
-    for i, (h, color) in enumerate(zip((22, 34, 46), colors)):
-        x = 10 + i * 16
-        d.rectangle((x, 54 - h, x + 11, 54), fill=color)
-    return img
-
-
-class TrayIcon(pystray.Icon):
-    """pystray icon that notices when Windows does not have it and adds it again.
-
-    pystray ignores the result of Shell_NotifyIcon, so a single failed add would
-    leave the overlay running without a tray icon until the next start.
-    """
-
-    def _message(self, code, flags, **kwargs):
-        """Same call as pystray's own, but returns whether Windows accepted it."""
-        return bool(tray_api.Shell_NotifyIcon(code, tray_api.NOTIFYICONDATAW(
-            cbSize=ctypes.sizeof(tray_api.NOTIFYICONDATAW),
-            hWnd=self._hwnd,
-            hID=id(self),
-            uFlags=flags,
-            **kwargs)))
-
-    def _registered(self):
-        # Modifying an icon fails when the taskbar does not know it.
-        return self._message(tray_api.NIM_MODIFY, tray_api.NIF_TIP, szTip=self.title)
-
-    def ensure_shown(self):
-        if not self.visible or self._registered():
-            return
-        self._show()
-        if self._registered():
-            print(time.strftime("%Y-%m-%d %H:%M:%S"), "tray icon was missing; added again",
-                  file=sys.stderr)
-
-
 def round_corners(hwnd):
     try:  # Windows 11: DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
         pref = ctypes.c_int(2)
@@ -770,6 +949,7 @@ class Toggle:
 
     def __init__(self, parent, s, value, on_change):
         self.value, self.on_change = value, on_change
+        self.enabled = True
         self.w, self.h = round(40 * s), round(20 * s)
         self.c = tk.Canvas(parent, width=self.w, height=self.h, bg=PANEL,
                            highlightthickness=0, bd=0, cursor="hand2")
@@ -789,6 +969,8 @@ class Toggle:
                       outline="")
 
     def _click(self, e):
+        if not self.enabled:
+            return
         self.value = not self.value
         self._draw()
         self.on_change(self.value)
@@ -859,9 +1041,13 @@ class SettingsPopup:
 
         startup = tk.Frame(body, bg=PANEL)
         startup.pack(fill="x", pady=(round(14 * s), 0))
-        tk.Label(startup, text=t("startup"), bg=PANEL, fg=FG,
-                 font=("Segoe UI", 9)).pack(side="left")
-        Toggle(startup, s, o._startup_enabled(), o.set_startup).c.pack(side="right")
+        self.startup_label = tk.Label(startup, text=t("startup"), bg=PANEL, fg=FG,
+                                      font=("Segoe UI", 9))
+        self.startup_label.pack(side="left")
+        self.startup = Toggle(startup, s, bool(o._startup_state), o.set_startup)
+        self.startup.c.pack(side="right")
+        o.set_startup(None)  # query only; never wait for schtasks in a Tk callback
+        self.startup_status()
 
         lang = tk.Frame(body, bg=PANEL)
         lang.pack(fill="x", pady=(round(12 * s), 0))
@@ -885,10 +1071,23 @@ class SettingsPopup:
         round_corners(ctypes.windll.user32.GetParent(win.winfo_id()))
 
         win.bind("<Escape>", lambda e: self.close())
-        win.bind("<FocusOut>", lambda e: win.after(80, self._close_if_unfocused))
+        self._focus_job = None
+        win.bind("<FocusOut>", self._lost_focus)
         win.deiconify()
         win.lift()
         win.focus_force()
+
+    def startup_status(self, failed=False):
+        self.startup.enabled = not self.o._startup_busy
+        self.startup.c.configure(cursor="hand2" if self.startup.enabled else "wait")
+        label = self.o.t("startup")
+        if not self.startup.enabled:
+            label += " …"
+        else:
+            self.startup.set(bool(self.o._startup_state))
+        if failed:
+            label += " · " + self.o.t("startup_error")
+        self.startup_label.configure(text=label, fg=load_color(100) if failed else FG)
 
     def _toggle_row(self, parent, title, subtitle, value, on_change):
         s = self.o.s
@@ -958,7 +1157,12 @@ class SettingsPopup:
     def _alpha_text(self):
         self.alpha_lbl.configure(text=f"{self.slider.value}%")
 
+    def _lost_focus(self, event):
+        if self._focus_job is None:
+            self._focus_job = self.win.after(80, self._close_if_unfocused)
+
     def _close_if_unfocused(self):
+        self._focus_job = None
         if self.o.editing or not self.win.winfo_exists():
             return
         try:
@@ -970,50 +1174,47 @@ class SettingsPopup:
 
     def close(self):
         if self.win.winfo_exists():
+            if self._focus_job is not None:
+                self.win.after_cancel(self._focus_job)
+                self._focus_job = None
             self.win.destroy()
         self.o.popup = None
         self.o.popup_closed_at = time.monotonic()
 
 
 class Overlay:
-    def __init__(self):
-        self.cfg = {"x": None, "y": None, "alpha": 0.85, "drives": ["C:\\", "D:\\"],
-                    "game_mode": False, "lang": default_language(),
-                    "auto_game": True, "extra_games": [], "not_games": [],
-                    "hover_hide": True, "ping_host": "1.1.1.1", "usb_drives": True}
-        try:
-            with open(CONFIG_PATH, encoding="utf-8") as f:
-                self.cfg.update(json.load(f))
-        except (OSError, ValueError):
-            pass
-        if self.cfg["lang"] not in STRINGS:
-            self.cfg["lang"] = "en"
-
+    def __init__(self, start_hidden=False):
+        self.cfg = load_config(CONFIG_PATH)
         self.gpu = Gpu()
-        self.net = Net()  # game mode only
+        self.net = Net()
         self.pinger = Pinger(self.cfg["ping_host"])
-        self.drives, self.disk_io, self.usage = [], {}, {}
-        self._find_drives()
-        psutil.cpu_percent(None, percpu=True)  # first call always returns 0; prime it
+        self.drives = list(self.cfg["drives"])
+        self.disk_snapshot = self.gpu_value = self.vm = self.rates = None
+        self.per_cpu = ()
+        self.rescan = True
         self.editing = False
-        self.visible = True  # deliberately not saved: hiding is only "for a while"
+        self.visible = not start_hidden  # session only, never written to the config
+        self.closing = False
+        self._tick_job = self._save_job = None
+        self._startup_busy = False
+        self._startup_state = None
         self.popup = None
         self.popup_closed_at = 0.0
-        self._proc_names = {}  # pid -> process name, for _keep_topmost()
+        self._proc_names = {}  # pid -> (name, expiry), for _keep_topmost()
         self.games = GameDetector(self.cfg["extra_games"], self.cfg["not_games"])
         self.game = None          # (pid, create_time, exe name) of the detected game
         self.auto_active = False  # game mode is on because of self.game, not by hand
         self.ticks = 0
         self.hover_hidden = False   # faded out because the cursor is over the overlay
-        self._left_at = None        # when the cursor last moved off, while hover-hidden
+        self._hover_box = None
         self._fade_job = None
-        self.cur_alpha = self.cfg["alpha"]
-        self.calls = queue.Queue()  # tray thread -> Tk thread
+        self.cur_alpha = self._target_alpha()
 
         self.root = root = tk.Tk()
         root.overrideredirect(True)
         root.attributes("-topmost", True)
-        root.attributes("-alpha", self.cfg["alpha"])
+        root.attributes("-alpha", self.cur_alpha)
+        root.protocol("WM_DELETE_WINDOW", self.quit)
         root.configure(bg=BG)
         root.report_callback_exception = self._log_error
 
@@ -1037,10 +1238,13 @@ class Overlay:
         root.bind("<ButtonRelease-1>", lambda e: self._save())
         root.bind("<Double-Button-1>", lambda e: self.editing and self.toggle_edit())
 
-        self._build_tray()
-        self._pump_calls()
+        self.tray = TrayIcon(root, self.toggle_settings, self._tray_menu, self._devices_changed)
+        self.tray.set_state(self.cfg["game_mode"], not self.visible)
+        self.gpu_sampler = Sampler(self.gpu, self.tray.post, self._on_gpu)
+        self.disk_sampler = Sampler(Drives(self.cfg), self.tray.post, self._on_drives)
+        root.bind("<Configure>", self._watch_cursor)
         self._tick()
-        self._poll_cursor()
+        self._watch_cursor()
 
     @staticmethod
     def _log_error(exc, val, tb):
@@ -1059,43 +1263,30 @@ class Overlay:
         self.cfg["lang"] = lang
         self._save()
         self._build_rows()  # the drive lines' 읽기 / 쓰기 labels are drawn once
-        if self.visible:
-            self._update()
-        self.tray.update_menu()
+        self._paint()
+        self._update_tip()
         if self.popup:  # rebuild it in the new language
             self.popup.close()
             self.popup = SettingsPopup(self)
 
     # ---- drives ----------------------------------------------------------
 
-    def _find_drives(self):
-        """Pick the drives to show: the configured ones plus plugged-in USB storage.
+    def _devices_changed(self):
+        self.rescan = True
+        self.net.reset()
+        if self.visible and not self.cfg["game_mode"] and self.disk_sampler.request(True):
+            self.rescan = False
 
-        Returns True if the list changed. Drives that can't be read right now
-        (unplugged, a card reader with no card in it) are left out.
-        """
-        drives = list(self.cfg["drives"])
-        if self.cfg["usb_drives"]:
-            listed = {d[:1].upper() for d in drives}
-            mask = _k32.GetLogicalDrives()  # bit 0 = A:
-            drives += [d for d in (f"{chr(65 + i)}:\\" for i in range(26) if mask >> i & 1)
-                       if d[0] not in listed and is_plug_in(d)]
-        self.usage = {}
-        for d in drives:
-            try:
-                self.usage[d] = psutil.disk_usage(d)
-            except OSError:
-                pass
-        drives = list(self.usage)
-        if drives == self.drives:
-            return False
-        old, self.drives, self.disk_io = self.disk_io, drives, {}
-        for d in drives:
-            name = d.rstrip("\\")
-            self.disk_io[name] = old.pop(name, None) or DiskIO(d)
-        for io in old.values():
-            io.close()
-        return True
+    def _on_drives(self, snapshot):
+        if not self.visible or self.cfg["game_mode"]:
+            return
+        self.disk_snapshot = snapshot
+        if snapshot is not None and list(snapshot[0]) != self.drives:
+            self.drives = list(snapshot[0])
+            self._resize_rows()
+            self._paint()
+        else:
+            self._paint_drives()
 
     def _resize_rows(self):
         """Redraw after a drive row came or went, growing away from the nearer screen edge."""
@@ -1112,6 +1303,7 @@ class Overlay:
         c = self.canvas
         c.delete("all")
         self.items, self.cores, self.compact, self.io_items = {}, [], {}, {}
+        self.drawn = {}
         if self.cfg["game_mode"]:
             self._build_compact()
         else:
@@ -1163,7 +1355,10 @@ class Overlay:
     def _build_full(self):
         s, c = self.s, self.canvas
         self.w = self.full_w
-        rows = ["CPU", "RAM", "GPU"] + [d.rstrip("\\") for d in self.drives]
+        rows = ["CPU", "RAM", "GPU"]
+        if self.cfg["show_net"]:
+            rows.append("NET")
+        rows.extend(d.rstrip("\\") for d in self.drives)
         core_h, core_gap = round(18 * s), round(4 * s)
         strip_h = round(4 * s) + core_h + core_gap  # per-thread strip under the CPU row
         io_h = round(14 * s)  # read / write / active line under each drive row
@@ -1198,7 +1393,7 @@ class Overlay:
                                             fill=load_color(0), width=0)
                     self.cores.append((cb, cx0, cx0 + cw, top, bottom))
                 offset = strip_h
-            elif name in self.disk_io:  # a drive
+            elif name.endswith(":"):
                 self._build_io_line(name, x0, x1, by1 + round(9 * s))
                 offset += io_h
 
@@ -1232,24 +1427,27 @@ class Overlay:
         items["active"] = i
         self.io_items[name] = items
 
-    def set_game_mode(self, on, manual=True):
-        """Game mode shrinks the overlay to one line: RAM / GPU / network / ping.
-
-        A manual change takes over from auto mode: it's not undone when the
-        detected game exits.
-        """
+    def set_game_mode(self, on, manual=True, refresh=True):
+        """Keep the right edge fixed. Automatic switches never rewrite manual settings."""
         if manual:
             self.auto_active = False
         right, y = self.root.winfo_x() + self.w, self.root.winfo_y()
         self.cfg["game_mode"] = on
+        if on:
+            self.disk_sampler.pause()
+            self.disk_snapshot, self.per_cpu = None, ()
+        elif not self.cfg["show_net"]:
+            self.net.reset()
+            self.rates = None
+        self.pinger.set_active(self.visible and on)
         self._build_rows()
-        # Keep the right edge fixed so a top-right overlay stays in the corner.
         self.root.geometry(f"+{right - self.w}+{y}")
-        self.root.update_idletasks()  # apply the move so _save() reads the new position
-        self._update()
-        self._save()
-        self.tray.icon = tray_image(on, not self.visible)
-        self.tray.update_menu()
+        self.root.update_idletasks()
+        if manual:
+            self._save()
+        self.tray.set_state(on, not self.visible)
+        if self.visible and refresh:
+            self._update()
         if self.popup:
             self.popup.refresh()
 
@@ -1267,23 +1465,20 @@ class Overlay:
             self.popup.refresh()
 
     def _check_game(self):
-        """Enter game mode when a game comes to the front; leave when it exits.
-
-        Alt-tabbing out doesn't count as leaving, so the overlay doesn't flip
-        back and forth mid-game. Turning game mode off by hand while a game runs
-        sticks until that game exits.
-        """
+        """Keep the detected game until that exact process exits, even after Alt+Tab."""
         if self.game:
             pid, created, _ = self.game
             try:
                 alive = psutil.Process(pid).create_time() == created
+            except psutil.AccessDenied:
+                return  # a temporary permission failure is not an exit
             except psutil.Error:
                 alive = False
             if not alive:
                 self.game = None
                 if self.auto_active:
                     self.auto_active = False
-                    self.set_game_mode(False, manual=False)
+                    self.set_game_mode(False, manual=False, refresh=False)
                 elif self.popup:
                     self.popup.refresh()
             return
@@ -1295,7 +1490,7 @@ class Overlay:
             self.game = (pid, *found)
             if not self.cfg["game_mode"]:
                 self.auto_active = True
-                self.set_game_mode(True, manual=False)
+                self.set_game_mode(True, manual=False, refresh=False)
             elif self.popup:
                 self.popup.refresh()
 
@@ -1335,16 +1530,23 @@ class Overlay:
         u.SetWindowLongW(self.hwnd, GWL_EXSTYLE, style)
 
     def set_visible(self, on):
-        """Hide by fading to fully transparent: the window stays click-through and
-        never has to be re-shown (which could steal focus from the popup)."""
+        if self.visible == on:
+            return
         if not on and self.editing:
             self.toggle_edit()
         self.visible = on
+        if not on:
+            self.pinger.set_active(False)
+            self.disk_sampler.pause()
+            self.gpu_sampler.pause()
+            self.net.reset()
+            self.gpu_value = self.disk_snapshot = self.rates = None
+        self._watch_cursor()
         self._set_alpha_now(self._target_alpha())
-        if on:
-            self._update()
-        self.tray.icon = tray_image(self.cfg["game_mode"], not on)
-        self.tray.update_menu()
+        self.tray.set_state(self.cfg["game_mode"], not on)
+        if self._tick_job is not None:
+            self.root.after_cancel(self._tick_job)
+        self._tick()
         if self.popup:
             self.popup.refresh()
 
@@ -1359,7 +1561,7 @@ class Overlay:
             self._save()
         if self.popup:
             self.popup.refresh()
-        self.tray.update_menu()
+        self._watch_cursor()
 
     def _drag_start(self, e):
         self._dx = e.x_root - self.root.winfo_x()
@@ -1371,31 +1573,17 @@ class Overlay:
 
     # ---- tray ------------------------------------------------------------
 
-    def _build_tray(self):
-        def call(fn, *args):
-            # pystray callbacks run on its own thread; hand work to the Tk thread.
-            return lambda icon, item: self.calls.put((fn, args))
-
-        def text(key):
-            return lambda item: self.t(key)  # re-read on update_menu()
-
-        # The default item is what a left click on the tray icon triggers.
-        menu = pystray.Menu(
-            pystray.MenuItem(text("settings"), call(self.toggle_settings), default=True),
-            pystray.MenuItem(text("show"), lambda icon, item: self.calls.put(
-                (self.set_visible, (not self.visible,))),
-                checked=lambda item: self.visible),
-            pystray.MenuItem(text("game"), lambda icon, item: self.calls.put(
-                (self.set_game_mode, (not self.cfg["game_mode"],))),
-                checked=lambda item: self.cfg["game_mode"]),
-            pystray.MenuItem(text("move_mode"), call(self.toggle_edit),
-                             checked=lambda item: self.editing),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem(text("quit"), call(self.quit)),
-        )
-        self.tray = TrayIcon("PerfOverlay", tray_image(self.cfg["game_mode"]),
-                             "Perf Overlay", menu)
-        self.tray.run_detached()
+    def _tray_menu(self):
+        # The tray thread only reads state. Selected commands run on the Tk thread.
+        return [
+            (self.t("settings"), self.toggle_settings, False),
+            (self.t("show"), lambda: self.set_visible(not self.visible), self.visible),
+            (self.t("game"), lambda: self.set_game_mode(not self.cfg["game_mode"]),
+             self.cfg["game_mode"]),
+            (self.t("move_mode"), self.toggle_edit, self.editing),
+            None,
+            (self.t("quit"), self.quit, False),
+        ]
 
     def toggle_settings(self):
         if self.popup:
@@ -1405,19 +1593,16 @@ class Overlay:
         elif time.monotonic() - self.popup_closed_at > 0.4:
             self.popup = SettingsPopup(self)
 
-    def _pump_calls(self):
-        self.root.after(100, self._pump_calls)  # first, so one failing call can't stop it
-        while not self.calls.empty():
-            fn, args = self.calls.get_nowait()
-            fn(*args)
-
     def set_alpha(self, a):
         self.cfg["alpha"] = a
         self._set_alpha_now(self._target_alpha())
-        self._save()
+        if self._save_job is not None:
+            self.root.after_cancel(self._save_job)
+        self._save_job = self.root.after(350, self._save)
 
     def set_hover_hide(self, on):
         self.cfg["hover_hide"] = on
+        self._watch_cursor()
         self._save()
 
     # ---- hover to hide ---------------------------------------------------
@@ -1438,133 +1623,235 @@ class Overlay:
         self._set_alpha_now(a)
         self._fade_job = self.root.after(15, self._fade) if a != target else None
 
-    def _poll_cursor(self):
-        """Fade out while the cursor is over the overlay so whatever is under it shows.
-
-        The overlay is click-through, so it gets no mouse events; poll instead.
-        It comes back once the cursor has been clearly away for a moment, so
-        brushing past the edge doesn't make it flicker.
-        """
-        self.root.after(80, self._poll_cursor)
-        hide = False
+    def _watch_cursor(self, event=None):
+        """Tell the tray thread when the click-through area actually moves or changes."""
+        if self.closing or (event is not None and event.widget is not self.root):
+            return
+        box = None
         if self.visible and not self.editing and self.cfg["hover_hide"]:
-            px, py = cursor_pos()
-            x0, y0 = self.root.winfo_x(), self.root.winfo_y()
-            m = round((24 if self.hover_hidden else 4) * self.s)
-            inside = x0 - m <= px < x0 + self.w + m and y0 - m <= py < y0 + self.h + m
-            if inside:
-                hide, self._left_at = True, None
-            elif self.hover_hidden:
-                if self._left_at is None:
-                    self._left_at = time.monotonic()
-                hide = time.monotonic() - self._left_at < 0.3
-        if hide != self.hover_hidden:
+            box = (self.root.winfo_x(), self.root.winfo_y(), self.w, self.h,
+                   round(4 * self.s), round(24 * self.s))
+        if box == self._hover_box:
+            return
+        self._hover_box = box
+        self.tray.watch_cursor(box, self.hover_hidden, self._hover_changed)
+        if box is None:
+            self._hover_changed(None, False)
+
+    def _hover_changed(self, box, hide):
+        # Ignore a late event from before a move, edit or mode switch.
+        if box is self._hover_box and hide != self.hover_hidden:
             self.hover_hidden = hide
             if not self._fade_job:
                 self._fade()
 
-    def _startup_enabled(self):
-        return startup_task_exists()
-
     def set_startup(self, enable):
-        # Registering a task goes through PowerShell (~1-2 s); keep the UI responsive.
-        threading.Thread(target=set_startup_task, args=(enable,), daemon=True).start()
+        """Serialize startup changes and reconcile the toggle with the actual task."""
+        if self._startup_busy:
+            return
+        self._startup_busy = True
+        if self.popup:
+            self.popup.startup_status()
+
+        def worker():
+            try:
+                ok = enable is None or set_startup_task(enable)
+                state = startup_task_exists()
+                failed = not ok or (enable is not None and enable != state)
+            except (OSError, subprocess.SubprocessError):
+                traceback.print_exc()
+                state, failed = self._startup_state, True
+            self.tray.post(self._startup_done, state, failed)
+
+        threading.Thread(target=worker, name="PerfOverlay-Startup", daemon=True).start()
+
+    def _startup_done(self, state, failed):
+        self._startup_state, self._startup_busy = state, False
+        if self.popup:
+            self.popup.startup_status(failed)
 
     def quit(self):
+        if self.closing:
+            return
+        self.closing = True
+        if self.popup:
+            self.popup.close()
+        for job in (self._tick_job, self._fade_job):
+            if job is not None:
+                self.root.after_cancel(job)
+        if self._save_job is not None:
+            self._save()
+        self.pinger.set_active(False)
+        self.disk_sampler.stop()
+        self.gpu_sampler.stop()
         self.tray.stop()
-        self.root.destroy()
+        self._finish_close(time.monotonic() + 1.0)
+
+    def _finish_close(self, deadline):
+        # A virtual event may already be waiting to enter Tcl. Keep its event loop
+        # alive until the tray returns, with a bound in case Explorer is unresponsive.
+        if self.tray.running and time.monotonic() < deadline:
+            self.root.after(10, self._finish_close, deadline)
+        else:
+            self.root.destroy()
 
     def _save(self):
-        self.cfg["x"], self.cfg["y"] = self.root.winfo_x(), self.root.winfo_y()
+        if self._save_job is not None:
+            self.root.after_cancel(self._save_job)
+            self._save_job = None
+        x, y = self.root.winfo_x(), self.root.winfo_y()
         data = dict(self.cfg)
-        if self.auto_active:  # store the hand-picked mode, not the temporary one
+        if self.auto_active:
+            # Store the position of the normal layout, not the temporary wider strip.
+            x += self.w - self.full_w
             data["game_mode"] = False
+        data["x"], data["y"] = x, y
         try:
-            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-        except OSError:
-            pass
+            save_config(CONFIG_PATH, data)
+            self.cfg["x"], self.cfg["y"] = x, y
+        except (OSError, ValueError) as exc:
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), "settings not saved:", exc,
+                  file=sys.stderr)
 
     # ---- update loop -----------------------------------------------------
 
+    def _text(self, item, text, color):
+        if self.drawn.get(item) == (text, color):
+            return False
+        self.canvas.itemconfigure(item, text=text, fill=color)
+        self.drawn[item] = text, color
+        return True
+
+    def _bar(self, item, color, x0, y0, x1, y1):
+        box = (round(x0), round(y0), round(x1), round(y1))
+        old_box, old_color = self.drawn.get(item, (None, None))
+        if box != old_box:
+            self.canvas.coords(item, *box)
+        if color != old_color:
+            self.canvas.itemconfigure(item, fill=color)
+        self.drawn[item] = box, color
+
     def _set_row(self, name, pct, detail="", value=None):
-        """pct drives the bar; value replaces the default "NN%" text on the right."""
         d, v, bar, x0, x1, by0, by1, ty = self.items[name]
-        c = self.canvas
         if pct is None:
-            c.itemconfigure(v, text="N/A", fill=DIM)
-            c.coords(bar, x0, by0, x0, by1)
+            text, color, pct = "N/A", DIM, 0.0
         else:
             pct = max(0.0, min(100.0, pct))
-            c.itemconfigure(v, text=value or f"{pct:3.0f}%", fill=FG)
-            c.coords(bar, x0, by0, x0 + (x1 - x0) * pct / 100, by1)
-            c.itemconfigure(bar, fill=load_color(pct))
-        c.itemconfigure(d, text=detail)
-        # Keep the detail text just left of the value, whose width varies.
-        c.coords(d, c.bbox(v)[0] - round(8 * self.s), ty)
+            text, color = value or f"{pct:3.0f}%", FG
+        if self._text(v, text, color):
+            self.canvas.coords(d, self.canvas.bbox(v)[0] - round(8 * self.s), ty)
+        self._text(d, detail, DIM)
+        self._bar(bar, load_color(pct), x0, by0, x0 + (x1 - x0) * pct / 100, by1)
 
     def _set_io(self, name, io):
-        """Fill a drive's read / write / active line; idle numbers stay dim."""
-        c, k = self.canvas, self.io_items[name]
+        k = self.io_items[name]
         if io is None:
             for key in k:
-                c.itemconfigure(k[key], text="N/A" if key == "active" else "--", fill=DIM)
+                self._text(k[key], "N/A" if key == "active" else "--", DIM)
             return
         rd, wr, active = io
         for key, bps in (("read", rd), ("write", wr)):
-            c.itemconfigure(k[key], text=fmt_rate(bps), fill=FG if bps >= 1024 else DIM)
-        c.itemconfigure(k["active"], text=f"{active:.0f}%",
-                        fill=DIM if active < 1 else FG if active < 60 else load_color(active))
+            self._text(k[key], fmt_rate(bps), FG if bps >= 1024 else DIM)
+        color = DIM if active < 1 else FG if active < 60 else load_color(active)
+        self._text(k["active"], f"{active:.0f}%", color)
 
-    def _update_compact(self):
-        c, k = self.canvas, self.compact
-        # Plain white while fine; only warn colors (>=60%) stand out.
-        tint = lambda pct: FG if pct < 60 else load_color(pct)
+    def _paint_drives(self):
+        if self.drawn.get("drives", False) is self.disk_snapshot:
+            return
+        self.drawn["drives"] = self.disk_snapshot
+        usage, io = self.disk_snapshot or ({}, {})
+        for drive in self.drives:
+            name, u = drive.rstrip("\\"), usage.get(drive)
+            if u is None:
+                self._set_row(name, None)
+            else:
+                self._set_row(name, u.percent,
+                              self.t("disk_used", pct=f"{u.percent:.0f}", total=fmt_size(u.total)),
+                              self.t("disk_free", free=fmt_size(u.free)))
+            self._set_io(name, io.get(drive))
 
-        vm = psutil.virtual_memory()
-        c.itemconfigure(k["RAM"], text=f"{vm.percent:.0f}%", fill=tint(vm.percent))
+    def _on_gpu(self, value):
+        self.gpu_value = value
+        if self.visible:
+            self._paint_gpu()
+            self._update_tip()
 
-        g = self.gpu.read()
-        if g is None:
-            c.itemconfigure(k["GPU"], text="N/A", fill=DIM)
-            gpu_txt = "N/A"
+    def _paint_gpu(self):
+        g = self.gpu_value
+        if self.cfg["game_mode"]:
+            self._text(self.compact["GPU"], "N/A" if g is None else f"{g[0]}%",
+                       DIM if g is None else FG if g[0] < 60 else load_color(g[0]))
+        elif g is None:
+            self._set_row("GPU", None)
         else:
-            c.itemconfigure(k["GPU"], text=f"{g[0]}%", fill=tint(g[0]))
-            gpu_txt = f"{g[0]}%"
+            util, used, total = g
+            self._set_row("GPU", util, f"VRAM {used:.1f} / {total:.0f} GB")
 
-        down, up = self.net.read() or (0.0, 0.0)
-        c.itemconfigure(k["down"], text=fmt_rate_short(down))
-        c.itemconfigure(k["up"], text=fmt_rate_short(up))
-
+    def _ping_text(self):
         rtt = self.pinger.rtt
-        if rtt is None:
-            ping_txt, color = "--", DIM
-        elif rtt < 0:  # lost
-            ping_txt, color = "--", load_color(100)
-        else:
-            ping_txt = f"{min(rtt, 999)}ms"
-            color = FG if rtt < 80 else load_color(60 if rtt < 150 else 100)
-        c.itemconfigure(k["ping"], text=ping_txt, fill=color)
+        if rtt is None or rtt < 0:
+            return "--", DIM if rtt is None else load_color(100)
+        color = FG if rtt < 80 else load_color(60 if rtt < 150 else 100)
+        return f"{min(rtt, 999)}ms", color
 
-        tip = self.t("game_tip_auto" if self.auto_active else "game_tip")
-        self.tray.title = (f"{tip} RAM {vm.percent:.0f}% · GPU {gpu_txt} · "
-                           f"↓ {fmt_rate(down)} ↑ {fmt_rate(up)} · PING {ping_txt}")
+    def _paint(self):
+        if not self.visible or self.vm is None:
+            return
+        vm = self.vm
+        self._paint_gpu()
+        if self.cfg["game_mode"]:
+            k = self.compact
+            self._text(k["RAM"], f"{vm.percent:.0f}%",
+                       FG if vm.percent < 60 else load_color(vm.percent))
+            down, up = self.rates or (0.0, 0.0)
+            self._text(k["down"], fmt_rate_short(down), FG)
+            self._text(k["up"], fmt_rate_short(up), FG)
+            self._text(k["ping"], *self._ping_text())
+            return
+        per = self.per_cpu
+        if per:
+            self._set_row("CPU", sum(per) / len(per), self.t("threads", n=len(per)))
+            for (cb, cx0, cx1, top, bottom), pct in zip(self.cores, per):
+                self._bar(cb, load_color(pct), cx0, bottom - (bottom - top) * pct / 100, cx1, bottom)
+        self._set_row("RAM", vm.percent,
+                      f"{vm.used / 2**30:.1f} / {vm.total / 2**30:.1f} GB")
+        if self.cfg["show_net"]:
+            if self.rates is None:
+                self._set_row("NET", None)
+            else:
+                down, up = self.rates
+                rx, tx = self.net.row.rx_speed, self.net.row.tx_speed
+                pct = 800 * max(down / rx if rx else 0, up / tx if tx else 0)
+                self._set_row("NET", pct, f"↑ {fmt_rate(up)}", f"↓ {fmt_rate(down)}")
+        self._paint_drives()
+
+    def _update_tip(self):
+        if not self.visible:
+            self.tray.title = self.t("hidden_tip")
+        elif self.vm is not None:
+            gpu = "N/A" if self.gpu_value is None else f"{self.gpu_value[0]}%"
+            stats = f"RAM {self.vm.percent:.0f}% · GPU {gpu}"
+            if self.cfg["game_mode"]:
+                tip = self.t("game_tip_auto" if self.auto_active else "game_tip")
+                down, up = self.rates or (0.0, 0.0)
+                self.tray.title = (f"{tip} {stats} · ↓ {fmt_rate(down)} ↑ {fmt_rate(up)} · "
+                                   f"PING {self._ping_text()[0]}")
+            elif self.per_cpu:
+                self.tray.title = f"CPU {sum(self.per_cpu) / len(self.per_cpu):.0f}% · {stats}"
 
     def _tick(self):
-        # Schedule first: an error below gets logged but must not stop the loop
-        # (a GPU read crash once left the overlay frozen).
-        self.root.after(INTERVAL_MS, self._tick)
+        # Always schedule first. A failed measurement cannot stop future ticks.
+        delay = INTERVAL_MS if self.visible else HIDDEN_INTERVAL_MS
+        self._tick_job = self.root.after(delay, self._tick)
+        self.tray.ensure_shown()
+        if not self.visible:
+            self._update_tip()
+            return
         self.ticks += 1
-        self.pinger.set_active(self.visible and self.cfg["game_mode"])
-        if self.visible:
-            if self.cfg["auto_game"] and self.ticks % 2 == 0:
-                self._check_game()
-            self._update()
-            self._keep_topmost()
-        else:
-            self.tray.title = self.t("hidden_tip")  # nothing measured while hidden
-        if self.ticks % TRAY_CHECK_TICKS == 0:
-            self.tray.ensure_shown()
+        if self.cfg["auto_game"] and self.ticks % 2 == 0:
+            self._check_game()
+        self._update()
+        self._keep_topmost()
         if self.gpu.crashed and not self._restarted_recently():
             self._restart()
 
@@ -1583,14 +1870,21 @@ class Overlay:
         global _instance_mutex
         print(time.strftime("%Y-%m-%d %H:%M:%S"), "nvml.dll faulted; restarting", file=sys.stderr)
         k32 = ctypes.windll.kernel32
+        if self._save_job is not None:
+            self._save()
+        exe = named_exe()
         if _instance_mutex:  # let the new process take the single-instance mutex
             k32.CloseHandle(wintypes.HANDLE(_instance_mutex))
             _instance_mutex = None
-        subprocess.Popen([named_exe(), os.path.abspath(__file__),
-                          RESTART_FLAG, str(time.time())],
-                         cwd=HERE, creationflags=subprocess.DETACHED_PROCESS)
-        self._save()
-        self.tray.stop()  # remove the tray icon now rather than leaving a ghost
+        try:
+            subprocess.Popen([exe, os.path.abspath(__file__), RESTART_FLAG, str(time.time())],
+                             cwd=HERE, creationflags=subprocess.DETACHED_PROCESS)
+        except OSError:
+            already_running()  # reclaim the mutex; keep working without GPU stats
+            sys.argv.extend([RESTART_FLAG, str(time.time())])
+            raise
+        self.tray.stop()
+        self.tray.join()
         # Skip normal shutdown: unloading the faulted nvml.dll can hang.
         k32.TerminateProcess(wintypes.HANDLE(-1), 0)  # -1 = this process
 
@@ -1608,7 +1902,9 @@ class Overlay:
         r, cloaked, pid = wintypes.RECT(), ctypes.c_int(), wintypes.DWORD()
         covered = False
         h = u.GetTopWindow(None)
-        while h and h != self.hwnd:  # walks the z-order from the top down to us
+        visited = set()
+        while h and h != self.hwnd and h not in visited:
+            visited.add(h)  # the z-order can change while walking it
             if u.IsWindowVisible(h) and not u.IsIconic(h):
                 u.GetWindowRect(h, ctypes.byref(r))
                 if r.left < x1 and r.right > x0 and r.top < y1 and r.bottom > y0:
@@ -1625,51 +1921,42 @@ class Overlay:
                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
     def _process_name(self, pid):
-        if pid not in self._proc_names:
+        now = time.monotonic()
+        name, expires = self._proc_names.get(pid, ("", 0))
+        if now >= expires:
             try:
-                self._proc_names[pid] = psutil.Process(pid).name().lower()
+                name = psutil.Process(pid).name().lower()
             except psutil.Error:
                 return ""
-        return self._proc_names[pid]
+            if len(self._proc_names) >= 64:
+                self._proc_names.clear()
+            self._proc_names[pid] = name, now + 30
+        return name
 
     def _update(self):
-        """Refresh what's shown; game mode doesn't measure CPU or disks at all."""
-        if self.cfg["game_mode"]:
-            self._update_compact()
-            return
-        if self._find_drives():  # USB storage was plugged in or removed
-            self._resize_rows()
-        per = psutil.cpu_percent(None, percpu=True)
-        cpu = sum(per) / len(per)
-        self._set_row("CPU", cpu, self.t("threads", n=len(per)))
-        for (cb, cx0, cx1, top, bottom), pct in zip(self.cores, per):
-            self.canvas.coords(cb, cx0, bottom - (bottom - top) * pct / 100, cx1, bottom)
-            self.canvas.itemconfigure(cb, fill=load_color(pct))
-
-        vm = psutil.virtual_memory()
-        self._set_row("RAM", vm.percent,
-                      f"{vm.used / 2**30:.1f} / {vm.total / 2**30:.1f} GB")
-
-        g = self.gpu.read()
-        if g is None:
-            self._set_row("GPU", None)
-            gpu_txt = "N/A"
-        else:
-            util, used, total = g
-            self._set_row("GPU", util, f"VRAM {used:.1f} / {total:.0f} GB")
-            gpu_txt = f"{util}%"
-
-        for drive, u in self.usage.items():
-            self._set_row(drive.rstrip("\\"), u.percent,
-                          self.t("disk_used", pct=f"{u.percent:.0f}", total=fmt_size(u.total)),
-                          self.t("disk_free", free=fmt_size(u.free)))
-        for name, io in self.disk_io.items():
-            self._set_io(name, io.read())
-
-        self.tray.title = f"CPU {cpu:.0f}% · RAM {vm.percent:.0f}% · GPU {gpu_txt}"
+        game = self.cfg["game_mode"]
+        self.pinger.set_active(game)
+        if not game:
+            if self.disk_sampler.request(self.rescan):
+                self.rescan = False
+            self.per_cpu = psutil.cpu_percent(None, percpu=True)
+        self.vm = psutil.virtual_memory()
+        if game or self.cfg["show_net"]:
+            self.rates = self.net.read()
+        self._paint()
+        # An absent driver does not need a worker round trip on every tick.
+        if self.gpu.crashed or (self.gpu.loaded and self.gpu.nvml is None):
+            self._update_tip()
+        elif not self.gpu_sampler.request():
+            self._update_tip()
 
     def run(self):
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            if not self.closing:
+                self.quit()
+            self.tray.join()
 
 
 def setup_logging():
@@ -1681,15 +1968,21 @@ def setup_logging():
             os.remove(LOG_PATH)
     except OSError:
         pass
-    log = open(LOG_PATH, "a", encoding="utf-8", buffering=1)
+    try:
+        log = open(LOG_PATH, "a", encoding="utf-8", buffering=1)
+    except OSError:
+        log = open(os.devnull, "w", encoding="utf-8")
     sys.stdout = sys.stderr = log
 
 
 def already_running():
     """Single instance: a named mutex stays held for as long as this process lives."""
     global _instance_mutex
-    _instance_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\PerfOverlay")
-    return ctypes.windll.kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
+    _k32.CreateMutexW.restype = wintypes.HANDLE
+    _instance_mutex = _k32.CreateMutexW(None, False, "Local\\PerfOverlay")
+    if not _instance_mutex:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
 
 
 if __name__ == "__main__":
@@ -1704,7 +1997,7 @@ if __name__ == "__main__":
     ctypes.windll.kernel32.SetErrorMode(1)
     try:
         migrate_legacy_startup()
-        Overlay().run()
+        Overlay(start_hidden="--start-hidden" in sys.argv).run()
     except Exception:
         print(time.strftime("%Y-%m-%d %H:%M:%S"), "crashed:", file=sys.stderr)
         traceback.print_exc()

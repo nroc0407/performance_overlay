@@ -4,3 +4,7 @@ perf_overlay.json
 perf_overlay.log
 # PerfOverlay.exe: per-machine copy of pythonw.exe
 runtime/
+__pycache__/
+.qa/
+# Local source distribution (no PC-specific settings)
+dist/PerfOverlay-*.zip
